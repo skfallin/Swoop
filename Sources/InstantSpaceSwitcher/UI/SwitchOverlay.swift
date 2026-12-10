@@ -34,6 +34,8 @@ final class SwitchOverlay {
     var steps: UInt32
     var count = 1
     let start = CACurrentMediaTime()
+    var shownAt: CFTimeInterval?  // overlay on screen
+    var committedAt: CFTimeInterval?  // nil while the first switch is still deferred in C
     var sheet: CALayer?
     var next: CALayer?  // the Slide push's incoming Space, kept across the burst so it never jumps
     var extra: Double { 0.04 * Double(max(steps, 1) - 1) }  // multi-step jumps take longer to land
@@ -98,7 +100,10 @@ final class SwitchOverlay {
       if now - lastSwitchAt < 0.3 { return false }
       capped = false
     }
-    if burst != nil { return coalesce(direction, steps, now) }
+    if let b = burst {
+      if displayID(b.screen) != displayID(screen) { interrupt(); return false }  // the overlay would stay on the old display
+      return coalesce(direction, steps, now)
+    }
     if active != nil || captureBusy {
       log.info("skipped: active=\(self.active != nil) busy=\(self.captureBusy)")
       return false
@@ -113,7 +118,9 @@ final class SwitchOverlay {
 
     if style == .blur {
       showBlur(on: window)
-      after(0.08, gen) {
+      burst?.shownAt = CACurrentMediaTime()
+      // Half the fade-in: ease-out is ~90% blurred by then, and the Dock needs longer than this to show anything.
+      after(0.04, gen) {
         self.committed(gen)
         self.settle(gen)
       }
@@ -139,13 +146,11 @@ final class SwitchOverlay {
         self.log.info("capture nil -> instant")
         return self.instant(gen)
       }
-      // A coalesced switch was committed early, so a Space change already reported means this may show the wrong Space.
-      if (self.burst?.count ?? 1) > 1, self.spaceChangedAt != nil {
-        self.log.info("snapshot taken after a Space change -> instant")
-        return self.instant(gen)
-      }
       self.awaitingSnapshot = nil
-      self.burst?.sheet = self.showSnapshot(image, on: window, scale: screen.backingScaleFactor)
+      let sheet = self.showSnapshot(image, on: window, scale: screen.backingScaleFactor)
+      self.burst?.sheet = sheet
+      self.burst?.shownAt = CACurrentMediaTime()
+      self.anticipate(sheet, style: style, direction: direction, width: screen.visibleFrame.width)
       // Two frames on screen before the Space changes, so the new Space can't flash through.
       self.after(0.033, gen) {
         self.committed(gen)
@@ -164,17 +169,23 @@ final class SwitchOverlay {
       interrupt()
       return false
     }
+    let flipped = direction != b.direction
+    // First switch still deferred (capture in flight or the pre-commit wait): C folds a same-direction switch into it, so
+    // returning true lands both together after the snapshot. An opposite one made C post the first already: give up.
+    if b.committedAt == nil && flipped { interrupt(); return false }
     b.count += 1
     b.direction = direction  // Slide uses the latest direction
-    b.steps = steps
-    burst = b
+    b.steps = b.committedAt == nil ? b.steps + steps : steps
     log.info("coalesced: n=\(b.count)")
-    spaceChangedAt = nil
-    // Capture still in flight: C already posted the first switch, so this one becomes the pending switch and lands once the
-    // snapshot shows. Dropping the snapshot instead would make every fast second press instant.
-    if awaitingSnapshot != nil { return true }
+    if b.committedAt == nil { burst = b; return true }
 
     // Overlay is up: freeze whatever the reveal had reached, let this switch land now, and reveal once after it settles.
+    spaceChangedAt = nil
+    if flipped && b.style == .slide {  // the frozen incoming sheet sits on the old side; setNext recreates it on the right one
+      b.next?.removeFromSuperlayer()
+      b.next = nil
+    }
+    burst = b
     generation += 1
     awaitingNext = nil
     [b.sheet, b.next].compactMap { $0 }.forEach(freeze)
@@ -196,15 +207,21 @@ final class SwitchOverlay {
   private func settle(_ gen: Int) {
     guard let b = burst else { return }
     let quiet = b.steps > 1 || b.count > 1 ? 0.06 : 0
-    whenSettled(gen, settle: (b.style == .blur ? 0.05 : 0.08) + b.extra, quiet: quiet) {
+    // Minimum wait after the commit. Slide captures the new Space right after, so it keeps the longer margin.
+    let floor = b.style == .slide ? 0.08 : b.style == .blur ? 0.03 : 0.04
+    whenSettled(gen, settle: floor + b.extra, quiet: quiet) {
       guard let b = self.burst else { return }
-      self.log.info("burst end: n=\(b.count) after \(Int((CACurrentMediaTime() - b.start) * 1000)) ms")
+      let now = CACurrentMediaTime()
+      let ms = { (t: CFTimeInterval?) in t.map { String(Int(($0 - b.start) * 1000)) } ?? "-" }
+      self.log.info(
+        "burst end: n=\(b.count) shown=\(ms(b.shownAt)) commit=\(ms(b.committedAt)) space=\(ms(self.spaceChangedAt)) reveal=\(ms(now)) ms")
       if b.style == .blur { self.hideBlur(b.window, gen) } else { self.reveal(b) }
     }
   }
 
   /// Holds a layer where it currently is on screen, so a restarted reveal continues from there.
   private func freeze(_ layer: CALayer) {
+    CATransaction.flush()  // an animation added this very turn has no presentation layer yet, which would read as its end value
     let shown = layer.presentation() ?? layer
     CATransaction.begin()
     CATransaction.setDisableActions(true)
@@ -264,6 +281,7 @@ final class SwitchOverlay {
 
   private func committed(_ gen: Int) {
     commit(gen)
+    burst?.committedAt = CACurrentMediaTime()
     spaceChangedAt = nil
   }
 
@@ -364,6 +382,7 @@ final class SwitchOverlay {
 
   private func reveal(_ b: Burst) {
     guard let sheet = b.sheet else { return finish() }
+    freeze(sheet)  // the early drift is still running; continue from where it got to
     let gen = generation
     guard b.style == .slide else {
       play(sheet, style: b.style)
@@ -398,6 +417,24 @@ final class SwitchOverlay {
     let next = makeSheet(image, in: b.window, scale: b.screen.backingScaleFactor)
     next.setAffineTransform(CGAffineTransform(translationX: -slideSign(b.direction) * b.screen.visibleFrame.width, y: 0))
     burst?.next = next
+  }
+
+  /// Starts moving the moment the snapshot is up, so waiting for the Space to land isn't a frozen frame; `reveal` carries on from here.
+  private func anticipate(_ sheet: CALayer, style: SwitchAnimation, direction: ISSDirection, width: CGFloat) {
+    let (keyPath, from, to): (String, Double, Double)
+    switch style {
+    case .fade: (keyPath, from, to) = ("opacity", 1, 0.8)
+    case .zoom: (keyPath, from, to) = ("transform.scale", 1, 0.96)
+    case .slide: (keyPath, from, to) = ("transform.translation.x", 0, Double(slideSign(direction) * width * 0.03))
+    default: return
+    }
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    sheet.setValue(to, forKeyPath: keyPath)  // the model holds the end, so a drift that finishes early stays put
+    CATransaction.commit()
+    let drift = basic(keyPath, from: from, to: to, duration: 0.4 * speed)
+    drift.timingFunction = CAMediaTimingFunction(name: .linear)  // never eases into a stop before the real reveal
+    sheet.add(drift, forKey: "drift")
   }
 
   private func play(_ sheet: CALayer, style: SwitchAnimation) {

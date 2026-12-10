@@ -789,20 +789,30 @@ void iss_commit_pending_switch(void) {
 
 // Posts the gestures now, unless the host asks to defer them (e.g. to snapshot the screen first)
 static bool iss_dispatch_switch(ISSDirection direction, unsigned int steps, double velocity) {
-    // A newer request supersedes a deferred one, which must land first
-    iss_commit_pending_switch();
+    if (willSwitchCallback && pendingSwitch && pendingDirection == direction) {
+        // Same way: fold into the deferred switch so it can't land while the host is still snapshotting
+        pendingSteps += steps;
+    } else {
+        // An opposite request supersedes a deferred one, which must land first
+        iss_commit_pending_switch();
+        if (willSwitchCallback) {
+            pendingDirection = direction;
+            pendingSteps = steps;
+            pendingVelocity = velocity;
+            pendingSwitch = true;
+        }
+    }
 
-    if (willSwitchCallback) {
-        pendingDirection = direction;
-        pendingSteps = steps;
-        pendingVelocity = velocity;
-        pendingSwitch = true;
+    if (pendingSwitch) {
         if (willSwitchCallback(direction, steps)) {
             // Keeps predictions authoritative while the switch is deferred
             lastGestureTime = CFAbsoluteTimeGetCurrent();
             return true;
         }
+        // Declined: post everything deferred, including any folded-in steps
         pendingSwitch = false;
+        steps = pendingSteps;
+        velocity = pendingVelocity;
     }
 
     for (unsigned int i = 0; i < steps; i++) {
