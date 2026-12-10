@@ -16,6 +16,7 @@ final class SwitchOverlay {
   private var capped = false  // a burst hit its cap: stay instant until switching pauses
   private var lastSwitchAt: CFTimeInterval = 0
   private var generation = 0
+  private var hardStopAt: CFTimeInterval = 0
   private var awaitingSnapshot: Int?
   private var awaitingNext: Int?
   private var captureStart: (gen: Int, at: CFTimeInterval)?
@@ -93,7 +94,10 @@ final class SwitchOverlay {
     let style = SwitchAnimation.stored().effective(
       captureGranted: Self.canCapture,
       reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-    guard style.isCustom, let screen = cursorScreen() else { return false }
+    guard style.isCustom, let screen = cursorScreen() else {
+      if burst != nil { interrupt() }  // a live overlay must not outlast a switch we no longer animate
+      return false
+    }
     let now = CACurrentMediaTime()
     defer { lastSwitchAt = now }
     if capped {
@@ -177,7 +181,11 @@ final class SwitchOverlay {
     b.direction = direction  // Slide uses the latest direction
     b.steps = b.committedAt == nil ? b.steps + steps : steps
     log.info("coalesced: n=\(b.count)")
-    if b.committedAt == nil { burst = b; return true }
+    if b.committedAt == nil {
+      burst = b
+      armHardStop(generation)  // more steps -> a longer deadline
+      return true
+    }
 
     // Overlay is up: freeze whatever the reveal had reached, let this switch land now, and reveal once after it settles.
     spaceChangedAt = nil
@@ -197,7 +205,10 @@ final class SwitchOverlay {
 
   private func armHardStop(_ gen: Int) {
     // Whatever happens below: pre-reveal path (~0.8 s + 0.12 s push capture + extra) plus the scaled reveal.
-    after(1.1 + 0.4 * speed + (burst?.extra ?? 0), gen) {
+    let delay = 1.1 + 0.4 * speed + (burst?.extra ?? 0)
+    hardStopAt = CACurrentMediaTime() + delay
+    after(delay, gen) {
+      if CACurrentMediaTime() < self.hardStopAt - 0.001 { return }  // a later re-arm replaced this one
       if self.active != nil { self.log.info("hard stop fired while still active") }
       self.finish()
     }
@@ -382,7 +393,6 @@ final class SwitchOverlay {
 
   private func reveal(_ b: Burst) {
     guard let sheet = b.sheet else { return finish() }
-    freeze(sheet)  // the early drift is still running; continue from where it got to
     let gen = generation
     guard b.style == .slide else {
       play(sheet, style: b.style)
@@ -424,8 +434,8 @@ final class SwitchOverlay {
     let (keyPath, from, to): (String, Double, Double)
     switch style {
     case .fade: (keyPath, from, to) = ("opacity", 1, 0.8)
-    case .zoom: (keyPath, from, to) = ("transform.scale", 1, 0.96)
-    case .slide: (keyPath, from, to) = ("transform.translation.x", 0, Double(slideSign(direction) * width * 0.03))
+    case .zoom: (keyPath, from, to) = ("transform.scale", 1, 0.98)
+    case .slide: (keyPath, from, to) = ("transform.translation.x", 0, Double(slideSign(direction) * min(width * 0.03, 12)))
     default: return
     }
     CATransaction.begin()
@@ -438,6 +448,7 @@ final class SwitchOverlay {
   }
 
   private func play(_ sheet: CALayer, style: SwitchAnimation) {
+    freeze(sheet)  // the early drift is still running; continue from where it got to
     let (opacity, scale) = (sheet.opacity, sheet.affineTransform().a)  // a restarted burst continues from where it froze
     CATransaction.begin()
     CATransaction.setDisableActions(true)  // only our explicit animations should run
@@ -450,6 +461,7 @@ final class SwitchOverlay {
 
   /// Moving right pushes the old Space off to the left; critically damped so it never bounces.
   private func slide(_ old: CALayer, next: CALayer?, direction: ISSDirection, width: CGFloat) {
+    freeze(old)  // only now, so the drift keeps covering the next-Space capture
     let sign = slideSign(direction)
     let (oldFrom, nextFrom) = (old.affineTransform().tx, next?.affineTransform().tx ?? 0)  // non-zero when a burst froze mid-slide
     let travel = sign * width * (next == nil ? 1.05 : 1)  // the card needs extra to clear its shadow
