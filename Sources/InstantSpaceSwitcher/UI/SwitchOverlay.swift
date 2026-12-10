@@ -13,6 +13,7 @@ final class SwitchOverlay {
   private var filters: [CGDirectDisplayID: SCContentFilter] = [:]  // building one costs ~15 ms, so keep it
   private var active: NSWindow?
   private var generation = 0
+  private var interrupting = false
   private var awaitingSnapshot: Int?
   private var awaitingNext: Int?
   private var captureStart: (gen: Int, at: CFTimeInterval)?
@@ -49,6 +50,7 @@ final class SwitchOverlay {
     guard #available(macOS 14, *), SwitchAnimation.stored().usesSnapshot, Self.canCapture else { return }
     Task { @MainActor in
       for screen in NSScreen.screens {
+        _ = self.window(for: screen)  // an (ordered-out) window of ours lets the filter list and exclude the app
         if let id = self.displayID(screen) { _ = await self.capture(screen, id) }
       }
     }
@@ -82,12 +84,12 @@ final class SwitchOverlay {
     let gen = generation
     speed = SwitchAnimation.durationScale()
     let window = window(for: screen)
-    // Hard stop, whatever happens below: worst pre-reveal path ~0.8 s plus the slowest reveal (0.32 s x 1.5).
-    after(1.5, gen) {
+    let extra = 0.04 * Double(max(steps, 1) - 1)  // multi-step jumps take longer to land
+    // Hard stop, whatever happens below: pre-reveal path (~0.8 s + 0.12 s push capture + extra) plus the scaled reveal.
+    after(1.1 + 0.4 * speed + extra, gen) {
       if self.active != nil { self.log.info("hard stop fired while still active") }
       self.finish()
     }
-    let extra = 0.04 * Double(max(steps, 1) - 1)  // multi-step jumps take longer to land
     let quiet = steps > 1 ? 0.06 : 0
 
     if style == .blur {
@@ -138,13 +140,13 @@ final class SwitchOverlay {
   @available(macOS 14, *)
   private func filter(for id: CGDirectDisplayID) async -> SCContentFilter? {
     if let cached = filters[id] { return cached }
-    guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+    guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
       let display = content.displays.first(where: { $0.displayID == id })
     else { return nil }
     let mine = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
     let filter = SCContentFilter(display: display, excludingApplications: mine, exceptingWindows: [])
-    // shortcut: with no on-screen window of ours we aren't listed and can't be excluded, so don't cache; retry next time.
-    if !mine.isEmpty { filters[id] = filter }
+    // All windows, not just on-screen ones, so our hidden overlay/OSD windows still list the app; if not, retry next time.
+    if mine.isEmpty { log.info("filter not cached: app not listed") } else { filters[id] = filter }
     return filter
   }
 
@@ -211,15 +213,19 @@ final class SwitchOverlay {
     active = nil
     awaitingSnapshot = nil
     awaitingNext = nil
+    interrupting = false
   }
 
   /// Ends the running animation quickly; the bumped generation voids its pending timers and completions.
   private func interrupt() {
+    if interrupting { return }  // key repeat: the fade-out already running covers this switch too
     generation += 1
     awaitingSnapshot = nil
     awaitingNext = nil
     guard let window = active else { return }
+    interrupting = true
     let gen = generation
+    after(0.2, gen) { self.finish() }  // backstop in case the completion handler never fires
     NSAnimationContext.runAnimationGroup { ctx in
       ctx.duration = 0.08
       ctx.timingFunction = easeOut
