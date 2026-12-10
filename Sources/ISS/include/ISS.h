@@ -85,6 +85,25 @@ typedef void (*ISSSwitchCallback)(unsigned int newSpaceIndex);
 void iss_set_switch_callback(ISSSwitchCallback callback);
 
 /**
+ * @brief Callback invoked after bounds checks pass, right before a switch is posted.
+ * @param direction Direction of the switch.
+ * @param steps Number of spaces being crossed.
+ * @return true to defer posting: the host must later call iss_commit_pending_switch().
+ * Return false to let the switch post immediately (and do not commit).
+ */
+typedef bool (*ISSWillSwitchCallback)(ISSDirection direction, unsigned int steps);
+
+/**
+ * @brief Registers a callback that may defer switches. NULL (the default) never defers.
+ */
+void iss_set_will_switch_callback(ISSWillSwitchCallback callback);
+
+/**
+ * @brief Posts the switch deferred by the will-switch callback. No-op if none is pending.
+ */
+void iss_commit_pending_switch(void);
+
+/**
  * @brief Resets the predicted space indices so the next bounds check falls back
  * to live CGS data. Call this whenever the active space changes externally
  * (e.g. from activeSpaceDidChangeNotification).

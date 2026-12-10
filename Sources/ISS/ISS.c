@@ -77,6 +77,13 @@ static unsigned int syntheticEventsToPassThrough = 0;
 static double gestureSpeed = 2000.0;
 
 static ISSSwitchCallback switchCallback = NULL;
+static ISSWillSwitchCallback willSwitchCallback = NULL;
+
+// A switch the host deferred; posted by iss_commit_pending_switch
+static bool pendingSwitch = false;
+static ISSDirection pendingDirection = ISSDirectionLeft;
+static unsigned int pendingSteps = 0;
+static double pendingVelocity = 0.0;
 
 // Predictions dictionary: DisplayID (CFStringRef) -> Index (CFNumberRef)
 static CFMutableDictionaryRef predictionsDict = NULL;
@@ -768,15 +775,49 @@ bool iss_get_menubar_space_info(ISSSpaceInfo *info) {
     return load_space_info_for_display(info, false);
 }
 
+void iss_commit_pending_switch(void) {
+    if (!pendingSwitch) {
+        return;
+    }
+    pendingSwitch = false;
+    for (unsigned int i = 0; i < pendingSteps; i++) {
+        if (!iss_perform_switch_gesture(pendingDirection, pendingVelocity)) {
+            break;
+        }
+    }
+}
+
+// Posts the gestures now, unless the host asks to defer them (e.g. to snapshot the screen first)
+static bool iss_dispatch_switch(ISSDirection direction, unsigned int steps, double velocity) {
+    // A newer request supersedes a deferred one, which must land first
+    iss_commit_pending_switch();
+
+    if (willSwitchCallback) {
+        pendingDirection = direction;
+        pendingSteps = steps;
+        pendingVelocity = velocity;
+        pendingSwitch = true;
+        if (willSwitchCallback(direction, steps)) {
+            // Keeps predictions authoritative while the switch is deferred
+            lastGestureTime = CFAbsoluteTimeGetCurrent();
+            return true;
+        }
+        pendingSwitch = false;
+    }
+
+    for (unsigned int i = 0; i < steps; i++) {
+        if (!iss_perform_switch_gesture(direction, velocity)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool iss_switch_with_info(const ISSSpaceInfo *info, ISSDirection direction) {
     if (iss_should_block_switch(info, direction)) {
         return false;
     }
-    if (!iss_perform_switch_gesture(direction, gestureSpeed)) {
-        return false;
-    }
-
-    return true;
+    return iss_dispatch_switch(direction, 1, gestureSpeed);
 }
 
 bool iss_switch(ISSDirection direction) {
@@ -823,10 +864,8 @@ bool iss_switch_to_index(unsigned int targetIndex) {
     // Multiply velocity by number of steps for faster multi-space switching
     double velocity = gestureSpeed * steps;
 
-    for (unsigned int i = 0; i < steps; i++) {
-        if (!iss_perform_switch_gesture(direction, velocity)) {
-            return false;
-        }
+    if (!iss_dispatch_switch(direction, steps, velocity)) {
+        return false;
     }
 
     set_prediction(info.displayID, targetIndex);
@@ -857,4 +896,8 @@ void iss_reset_predictions(void) {
 
 void iss_set_switch_callback(ISSSwitchCallback callback) {
     switchCallback = callback;
+}
+
+void iss_set_will_switch_callback(ISSWillSwitchCallback callback) {
+    willSwitchCallback = callback;
 }
