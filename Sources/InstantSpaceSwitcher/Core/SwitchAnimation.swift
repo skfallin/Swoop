@@ -7,6 +7,22 @@ enum SwitchAnimation: String, CaseIterable {
   static let defaultsKey = "switchAnimation"
   static let instantSpeed = 2000.0
 
+  /// Duration multipliers for the custom styles, in popup order.
+  static let durationScaleKey = "animationDurationScale"
+  static let durationScales: [(title: String, factor: Double)] = [
+    ("Relaxed", 1.5), ("Normal", 1), ("Quick", 0.7), ("Snappy", 0.5),
+  ]
+  static let defaultScaleIndex = 1
+
+  /// Index of a saved factor in `durationScales`; anything unknown means Normal.
+  static func scaleIndex(for factor: Double) -> Int {
+    durationScales.firstIndex { $0.factor == factor } ?? defaultScaleIndex
+  }
+
+  static func durationScale(_ defaults: UserDefaults = .standard) -> Double {
+    durationScales[scaleIndex(for: defaults.double(forKey: durationScaleKey))].factor
+  }
+
   var title: String {
     switch self {
     case .instant: return "None (Instant)"

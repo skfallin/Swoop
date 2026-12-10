@@ -1,5 +1,6 @@
 import AppKit
 import ISS
+import OSLog
 import ScreenCaptureKit
 
 /// Hides the Dock's own transition: the switch lands instantly underneath while this overlay animates away.
@@ -16,7 +17,10 @@ final class SwitchOverlay {
   private var awaitingNext: Int?
   private var captureStart: (gen: Int, at: CFTimeInterval)?
   private var spaceChangedAt: CFTimeInterval?
+  private var speed = 1.0  // duration multiplier for this switch's reveal, from the Animation Speed setting
   private let easeOut = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+  // Watch with: log stream --level info --predicate 'subsystem == "com.interversehq.InstantSpaceSwitcher"'
+  private let log = Logger(subsystem: "com.interversehq.InstantSpaceSwitcher", category: "overlay")
 
   /// ScreenCaptureKit normally answers in ~30 ms; past this, switching without animation beats a late switch.
   private let captureBudget = 0.07
@@ -66,14 +70,23 @@ final class SwitchOverlay {
     let style = SwitchAnimation.stored().effective(
       captureGranted: Self.canCapture,
       reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-    // Rapid repeats switch instantly under the running animation instead of cutting it short.
-    guard style.isCustom, active == nil, awaitingSnapshot == nil, !captureBusy, let screen = cursorScreen()
-    else { return false }
+    guard style.isCustom, let screen = cursorScreen() else { return false }
+    // Rapid repeat: this switch lands instantly, so end the running animation fast instead of letting it play over a changed Space.
+    if active != nil || awaitingSnapshot != nil || captureBusy {
+      log.info("skipped: active=\(self.active != nil) awaiting=\(self.awaitingSnapshot != nil) busy=\(self.captureBusy)")
+      interrupt()
+      return false
+    }
 
     generation += 1
     let gen = generation
+    speed = SwitchAnimation.durationScale()
     let window = window(for: screen)
-    after(1.5, gen) { self.finish() }  // hard stop, whatever happens below
+    // Hard stop, whatever happens below: worst pre-reveal path ~0.8 s plus the slowest reveal (0.32 s x 1.5).
+    after(1.5, gen) {
+      if self.active != nil { self.log.info("hard stop fired while still active") }
+      self.finish()
+    }
     let extra = 0.04 * Double(max(steps, 1) - 1)  // multi-step jumps take longer to land
     let quiet = steps > 1 ? 0.06 : 0
 
@@ -87,20 +100,26 @@ final class SwitchOverlay {
     }
 
     guard #available(macOS 14, *), let displayID = displayID(screen) else { return false }
-    captureStart = (gen, CACurrentMediaTime())
+    let started = CACurrentMediaTime()
+    captureStart = (gen, started)
     awaitingSnapshot = gen
     // Never wait on a slow capture: switch without animation instead.
     after(captureBudget, gen) {
       guard self.awaitingSnapshot == gen else { return }
+      self.log.info("capture over \(Int(self.captureBudget * 1000)) ms budget -> instant")
       self.awaitingSnapshot = nil
       self.commit(gen)
     }
     Task { @MainActor in
       let image = await self.capture(screen, displayID)
+      self.log.info("capture \(Int((CACurrentMediaTime() - started) * 1000)) ms")
       if self.captureStart?.gen == gen { self.captureStart = nil }
       guard self.awaitingSnapshot == gen else { return }
       self.awaitingSnapshot = nil
-      guard let image else { return self.commit(gen) }
+      guard let image else {
+        self.log.info("capture nil -> instant")
+        return self.commit(gen)
+      }
       let sheet = self.showSnapshot(image, on: window, scale: screen.backingScaleFactor)
       // Two frames on screen before the Space changes, so the new Space can't flash through.
       self.after(0.033, gen) {
@@ -115,16 +134,17 @@ final class SwitchOverlay {
 
   // MARK: Capture
 
+  /// One filter per display that leaves our whole app out (OSD, overlays), so none of it is baked into a snapshot.
   @available(macOS 14, *)
   private func filter(for id: CGDirectDisplayID) async -> SCContentFilter? {
-    let osd = OSDWindow.shared.visibleWindowNumber  // a visible OSD must not end up in the snapshot
-    if osd == nil, let cached = filters[id] { return cached }
+    if let cached = filters[id] { return cached }
     guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
       let display = content.displays.first(where: { $0.displayID == id })
     else { return nil }
-    let hidden = content.windows.filter { Int($0.windowID) == osd }
-    let filter = SCContentFilter(display: display, excludingWindows: hidden)
-    if osd == nil { filters[id] = filter }
+    let mine = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
+    let filter = SCContentFilter(display: display, excludingApplications: mine, exceptingWindows: [])
+    // shortcut: with no on-screen window of ours we aren't listed and can't be excluded, so don't cache; retry next time.
+    if !mine.isEmpty { filters[id] = filter }
     return filter
   }
 
@@ -144,17 +164,6 @@ final class SwitchOverlay {
   @available(macOS 14, *)
   private func capture(_ screen: NSScreen, _ id: CGDirectDisplayID) async -> CGImage? {
     guard let filter = await filter(for: id) else { return nil }
-    return try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration(for: screen))
-  }
-
-  /// The Space we just switched to, taken with our own overlay left out.
-  @available(macOS 14, *)
-  private func captureBeneath(_ screen: NSScreen, _ id: CGDirectDisplayID) async -> CGImage? {
-    guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
-      let display = content.displays.first(where: { $0.displayID == id })
-    else { return nil }
-    let mine = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
-    let filter = SCContentFilter(display: display, excludingApplications: mine, exceptingWindows: [])
     return try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration(for: screen))
   }
 
@@ -178,8 +187,12 @@ final class SwitchOverlay {
       let now = CACurrentMediaTime()
       let landed = self.spaceChangedAt.map { now - $0 >= quiet } ?? false
       // Fallback: the notification can be missed, so don't wait on it forever.
-      if now - start >= settle + 0.3 || (landed && now - start >= settle) { run() }
-      else { self.whenSettled(gen, settle: settle, quiet: quiet, from: start, run) }
+      if now - start >= settle + 0.3 || (landed && now - start >= settle) {
+        let ms = Int((now - start) * 1000)
+        if landed { self.log.info("settled via notification after \(ms) ms") }
+        else { self.log.info("settled via fallback after \(ms) ms") }
+        run()
+      } else { self.whenSettled(gen, settle: settle, quiet: quiet, from: start, run) }
     }
   }
 
@@ -198,6 +211,22 @@ final class SwitchOverlay {
     active = nil
     awaitingSnapshot = nil
     awaitingNext = nil
+  }
+
+  /// Ends the running animation quickly; the bumped generation voids its pending timers and completions.
+  private func interrupt() {
+    generation += 1
+    awaitingSnapshot = nil
+    awaitingNext = nil
+    guard let window = active else { return }
+    let gen = generation
+    NSAnimationContext.runAnimationGroup { ctx in
+      ctx.duration = 0.08
+      ctx.timingFunction = easeOut
+      window.animator().alphaValue = 0
+    } completionHandler: {
+      MainActor.assumeIsolated { if self.generation == gen, self.active === window { self.finish() } }
+    }
   }
 
   private func makeSheet(_ image: CGImage, in window: NSWindow, scale: CGFloat) -> CALayer {
@@ -232,7 +261,7 @@ final class SwitchOverlay {
     window.orderFrontRegardless()
     active = window
     NSAnimationContext.runAnimationGroup { ctx in
-      ctx.duration = 0.08
+      ctx.duration = 0.08  // part of the pre-switch wait, so not scaled by the speed setting
       ctx.timingFunction = easeOut
       window.animator().alphaValue = 1
     }
@@ -240,7 +269,7 @@ final class SwitchOverlay {
 
   private func hideBlur(_ window: NSWindow, _ gen: Int) {
     NSAnimationContext.runAnimationGroup { ctx in
-      ctx.duration = 0.2
+      ctx.duration = 0.2 * speed
       ctx.timingFunction = easeOut
       window.animator().alphaValue = 0
     } completionHandler: {
@@ -256,18 +285,19 @@ final class SwitchOverlay {
     let gen = generation
     guard style == .slide else {
       play(sheet, style: style)
-      return after(0.32, gen) { self.finish() }
+      return after(0.32 * speed, gen) { self.finish() }
     }
     // A real push needs the new Space too; if it is late, the old one just slides away.
     guard #available(macOS 14, *) else { return slide(sheet, next: nil, direction: direction, width: screen.visibleFrame.width) }
     awaitingNext = gen
     after(0.12, gen) {
       guard self.awaitingNext == gen else { return }
+      self.log.info("push fallback: next Space capture late")
       self.awaitingNext = nil
       self.slide(sheet, next: nil, direction: direction, width: screen.visibleFrame.width)
     }
     Task { @MainActor in
-      let image = await self.captureBeneath(screen, displayID)
+      let image = await self.capture(screen, displayID)  // our overlay is excluded by the filter
       guard self.awaitingNext == gen else { return }
       self.awaitingNext = nil
       let next = image.map { self.makeSheet($0, in: window, scale: screen.backingScaleFactor) }
@@ -281,8 +311,8 @@ final class SwitchOverlay {
     sheet.opacity = 0
     if style == .zoom { sheet.setAffineTransform(CGAffineTransform(scaleX: 0.9, y: 0.9)) }
     CATransaction.commit()
-    if style == .zoom { sheet.add(basic("transform.scale", from: 1, to: 0.9, duration: 0.3), forKey: "scale") }
-    sheet.add(basic("opacity", from: 1, to: 0, duration: 0.25), forKey: "fade")
+    if style == .zoom { sheet.add(basic("transform.scale", from: 1, to: 0.9, duration: 0.3 * speed), forKey: "scale") }
+    sheet.add(basic("opacity", from: 1, to: 0, duration: 0.25 * speed), forKey: "fade")
   }
 
   /// Moving right pushes the old Space off to the left; critically damped so it never bounces.
@@ -297,17 +327,18 @@ final class SwitchOverlay {
     CATransaction.commit()
     old.add(spring(from: 0, to: travel), forKey: "slide")
     next?.add(spring(from: -sign * width, to: 0), forKey: "slide")
-    after(0.32, generation) { self.finish() }
+    after(0.32 * speed, generation) { self.finish() }
   }
 
   private func spring(from: CGFloat, to: CGFloat) -> CASpringAnimation {
     let spring = CASpringAnimation(keyPath: "transform.translation.x")
+    // Scaling stiffness by 1/k^2 and damping by 1/k keeps it critically damped while stretching time by k.
     spring.mass = 1
-    spring.stiffness = 480
-    spring.damping = 43.8
+    spring.stiffness = 480 / (speed * speed)
+    spring.damping = 43.8 / speed
     spring.fromValue = from
     spring.toValue = to
-    spring.duration = 0.3
+    spring.duration = 0.3 * speed
     return spring
   }
 

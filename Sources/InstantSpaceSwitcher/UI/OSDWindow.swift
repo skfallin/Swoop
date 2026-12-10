@@ -7,9 +7,6 @@ final class OSDWindow {
   private var label: NSTextField?
   private var hideTimer: Timer?
 
-  /// Window number while the OSD is showing, so screen captures can leave it out.
-  var visibleWindowNumber: Int? { window.flatMap { $0.alphaValue > 0 ? $0.windowNumber : nil } }
-
   private init() {}
 
   func show(message: String) {

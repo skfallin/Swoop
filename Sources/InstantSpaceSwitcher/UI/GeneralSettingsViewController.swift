@@ -29,6 +29,9 @@ final class GeneralSettingsViewController: NSViewController {
   }()
   private var animationNoteRow: NSGridRow?
   private let animationSpeedPopup = NSPopUpButton()
+  private var animationSpeedRow: NSGridRow?
+  private let animationScalePopup = NSPopUpButton()
+  private var animationScaleRow: NSGridRow?
   private let launchAtLoginCheckbox = NSButton(
     checkboxWithTitle: "Launch at login", target: nil, action: nil)
   private let hideMenuBarIconCheckbox = NSButton(
@@ -71,6 +74,8 @@ final class GeneralSettingsViewController: NSViewController {
     animationPopup.action = #selector(animationChanged)
     animationSpeedPopup.target = self
     animationSpeedPopup.action = #selector(animationSpeedChanged)
+    animationScalePopup.target = self
+    animationScalePopup.action = #selector(animationScaleChanged)
     animationNote.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
     animationNote.textColor = .secondaryLabelColor
     animationNote.preferredMaxLayoutWidth = 320
@@ -83,6 +88,7 @@ final class GeneralSettingsViewController: NSViewController {
     for duration in durationPresets { osdDurationPopup.addItem(withTitle: "\(duration)ms") }
     for style in SwitchAnimation.allCases { animationPopup.addItem(withTitle: style.title) }
     for speed in animationSpeedOptions { animationSpeedPopup.addItem(withTitle: speed) }
+    for scale in SwitchAnimation.durationScales { animationScalePopup.addItem(withTitle: scale.title) }
 
     // System
     let systemLabel = NSTextField(labelWithString: "System:")
@@ -106,7 +112,8 @@ final class GeneralSettingsViewController: NSViewController {
     // Animation
     formView.addRow(label: NSTextField(labelWithString: "Switch Animation:"), control: animationPopup)
     animationNoteRow = formView.addRow(label: nil, control: animationNoteStack)
-    formView.addRow(label: NSTextField(labelWithString: "Native Slide Speed:"), control: animationSpeedPopup)
+    animationScaleRow = formView.addRow(label: NSTextField(labelWithString: "Animation Speed:"), control: animationScalePopup)
+    animationSpeedRow = formView.addRow(label: NSTextField(labelWithString: "Native Slide Speed:"), control: animationSpeedPopup)
     formView.addSectionSpacing()
 
     // OSD
@@ -158,7 +165,10 @@ final class GeneralSettingsViewController: NSViewController {
   private func refreshAnimationControls() {
     let style = SwitchAnimation.stored(defaults)
     if let index = SwitchAnimation.allCases.firstIndex(of: style) { animationPopup.selectItem(at: index) }
-    animationSpeedPopup.isEnabled = style == .native
+    // Hide the row of the popup that doesn't apply: Native Slide has its own speed, the custom styles share a scale.
+    animationSpeedRow?.isHidden = style != .native
+    animationScaleRow?.isHidden = !style.isCustom
+    animationScalePopup.selectItem(at: SwitchAnimation.scaleIndex(for: defaults.double(forKey: SwitchAnimation.durationScaleKey)))
     let speed = defaults.double(forKey: "gestureSpeed")
     animationSpeedPopup.selectItem(at: animationSpeedValues.firstIndex(of: speed) ?? animationSpeedValues.count - 1)
     // Hide the row, not just the control, or it leaves a gap.
@@ -218,6 +228,11 @@ final class GeneralSettingsViewController: NSViewController {
     let isEnabled = sender.state == .on
     defaults.set(isEnabled, forKey: "swipeOverride")
     iss_set_swipe_override(isEnabled)
+  }
+
+  @objc private func animationScaleChanged(_ sender: NSPopUpButton) {
+    guard SwitchAnimation.durationScales.indices.contains(sender.indexOfSelectedItem) else { return }
+    defaults.set(SwitchAnimation.durationScales[sender.indexOfSelectedItem].factor, forKey: SwitchAnimation.durationScaleKey)
   }
 
   @objc private func animationSpeedChanged(_ sender: NSPopUpButton) {
