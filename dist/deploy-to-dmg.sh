@@ -25,8 +25,8 @@ echo "Creating DMG..."
 rm -f "${DMG_NAME}"
 
 VOLICON_ARGS=()
-if [ -f "Resources/ISS.icns" ]; then
-  VOLICON_ARGS+=(--volicon "Resources/ISS.icns")
+if [ -f "Resources/Swoop.icns" ]; then
+  VOLICON_ARGS+=(--volicon "Resources/Swoop.icns")
 fi
 
 create-dmg \

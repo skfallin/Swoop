@@ -7,9 +7,9 @@
 	<key>CFBundleExecutable</key>
 	<string>Swoop</string>
 	<key>CFBundleIconFile</key>
-	<string>ISS</string>
+	<string>Swoop</string>
 	<key>CFBundleIconName</key>
-	<string>ISS</string>
+	<string>Swoop</string>
 	<key>CFBundleIdentifier</key>
 	<string>io.github.skfallin.Swoop</string>
 	<key>CFBundleName</key>

@@ -74,7 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     observeAppActivation()
     refreshSpaceInfo()
 
-    if let appIcon = Bundle.main.image(forResource: "ISS") ?? NSImage(named: "ISS") {
+    if let appIcon = Bundle.main.image(forResource: "Swoop") ?? NSImage(named: "Swoop") {
       NSApp.applicationIconImage = appIcon
     }
   }
