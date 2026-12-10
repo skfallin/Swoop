@@ -25,10 +25,11 @@ enum Permissions {
     guard watcher == nil else { return }
     watcher = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { timer in
       MainActor.assumeIsolated {
-        guard SwitchOverlay.canCapture else { return }
+        let granted = SwitchOverlay.canCapture
+        guard granted || !SwitchAnimation.stored().usesSnapshot else { return }
         timer.invalidate()
         watcher = nil
-        relaunch()
+        if granted { relaunch() }  // otherwise the user picked a style that no longer needs it
       }
     }
   }

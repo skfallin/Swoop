@@ -738,6 +738,7 @@ bool iss_init(void) {
 
 void iss_destroy(void) {
     syntheticEventsToPassThrough = 0;
+    pendingSwitch = false;
     if (predictionsDict) {
         CFRelease(predictionsDict);
         predictionsDict = NULL;

@@ -99,8 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       let task = Process()
       task.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
       task.arguments = ["reset", "Accessibility", bundleId]
-      try? task.run()
-      task.waitUntilExit()
+      if (try? task.run()) != nil { task.waitUntilExit() }
     }
 
     let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String

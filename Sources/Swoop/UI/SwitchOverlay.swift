@@ -16,6 +16,7 @@ final class SwitchOverlay {
   private var capped = false  // a burst hit its cap: stay instant until switching pauses
   private var lastSwitchAt: CFTimeInterval = 0
   private var generation = 0
+  private var screenEpoch = 0  // bumped on display changes so an in-flight filter lookup isn't cached
   private var hardStopAt: CFTimeInterval = 0
   private var awaitingSnapshot: Int?
   private var awaitingNext: Int?
@@ -80,9 +81,14 @@ final class SwitchOverlay {
 
   private func screensChanged() {
     filters.removeAll()
+    screenEpoch += 1
     let live = Set(NSScreen.screens.compactMap(displayID))
     for (id, window) in windows where !live.contains(id) {
-      if active === window { finish() }
+      if active === window || burst?.window === window {
+        iss_commit_pending_switch()  // the deferred switch must still land
+        generation += 1
+        finish()
+      }
       window.close()
       windows[id] = nil
     }
@@ -248,13 +254,14 @@ final class SwitchOverlay {
   @available(macOS 14, *)
   private func filter(for id: CGDirectDisplayID) async -> SCContentFilter? {
     if let cached = filters[id] { return cached }
+    let epoch = screenEpoch
     guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
       let display = content.displays.first(where: { $0.displayID == id })
     else { return nil }
     let mine = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
     let filter = SCContentFilter(display: display, excludingApplications: mine, exceptingWindows: [])
     // All windows, not just on-screen ones, so our hidden overlay/OSD windows still list the app; if not, retry next time.
-    if mine.isEmpty { log.info("filter not cached: app not listed") } else { filters[id] = filter }
+    if mine.isEmpty { log.info("filter not cached: app not listed") } else if epoch == screenEpoch { filters[id] = filter }
     return filter
   }
 
@@ -416,7 +423,12 @@ final class SwitchOverlay {
       let image = await self.capture(b.screen, displayID)  // our overlay is excluded by the filter
       guard self.awaitingNext == gen else { return }
       self.awaitingNext = nil
-      if let image { self.setNext(image, b) }
+      if let image {
+        self.setNext(image, b)
+      } else {
+        self.burst?.next?.removeFromSuperlayer()  // it shows an earlier Space of this burst
+        self.burst?.next = nil
+      }
       self.slide(sheet, next: self.burst?.next, direction: b.direction, width: width)
     }
   }
@@ -526,6 +538,7 @@ final class SwitchOverlay {
     window.ignoresMouseEvents = true
     window.animationBehavior = .none
     window.isReleasedWhenClosed = false
+    window.sharingType = .none  // keep the full-screen snapshot out of other apps' screen recordings
     window.level = .screenSaver
     window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
     let host = NSView()

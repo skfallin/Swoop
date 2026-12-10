@@ -61,6 +61,7 @@ final class OSDWindow {
     )
 
     window.isReleasedWhenClosed = false
+    window.sharingType = .none
     window.isOpaque = false
     window.backgroundColor = .clear
     // Above SwitchOverlay (.screenSaver), or the number is hidden while the overlay animates.

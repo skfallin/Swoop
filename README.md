@@ -26,7 +26,7 @@ Selectable in **Settings → General**:
 
 **Animation Speed**: Relaxed, Normal, Quick, Snappy.
 
-Fade, Slide, Zoom, and Blur use a snapshot of the screen and require the Screen Recording permission (requested when you select one). Instant and macOS Native Slide require only Accessibility. Rapid repeated switches are merged into a single animation.
+Fade, Slide, and Zoom use a snapshot of the screen and require the Screen Recording permission (requested when you select one; Blur is used until it is granted). Instant, macOS Native Slide, and Blur require only Accessibility. Rapid repeated switches are merged into a single animation.
 
 ## Installation
 
