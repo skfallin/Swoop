@@ -20,7 +20,7 @@ for arg in "$@"; do
   esac
 done
 
-PRODUCT_NAME="InstantSpaceSwitcher"
+PRODUCT_NAME="Swoop"
 BUILD_DIR="build"
 
 if [[ "$CLEAN" == true ]]; then
@@ -100,7 +100,12 @@ echo "Injecting git SHA: ${GIT_SHA}"
 echo ""
 # A stable identity keeps Accessibility/Screen Recording grants across rebuilds; default is ad-hoc.
 echo "Signing (${CODESIGN_IDENTITY:-ad-hoc})..."
-codesign --force --deep --sign "${CODESIGN_IDENTITY:--}" "${APP_BUNDLE}"
+if [[ -n "${CODESIGN_IDENTITY}" ]]; then
+  # Hardened runtime + secure timestamp are required for notarization.
+  codesign --force --deep --options runtime --timestamp --sign "${CODESIGN_IDENTITY}" "${APP_BUNDLE}"
+else
+  codesign --force --deep --sign - "${APP_BUNDLE}"
+fi
 
 echo ""
 echo "App bundled at $(pwd)/${APP_BUNDLE} (${BUILD_CONFIG})"

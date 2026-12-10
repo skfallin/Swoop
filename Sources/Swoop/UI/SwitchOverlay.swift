@@ -23,8 +23,8 @@ final class SwitchOverlay {
   private var spaceChangedAt: CFTimeInterval?
   private var speed = 1.0  // duration multiplier for this switch's reveal, from the Animation Speed setting
   private let easeOut = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
-  // Watch with: log stream --level info --predicate 'subsystem == "com.interversehq.InstantSpaceSwitcher"'
-  private let log = Logger(subsystem: "com.interversehq.InstantSpaceSwitcher", category: "overlay")
+  // Watch with: log stream --level info --predicate 'subsystem == "io.github.skfallin.Swoop"'
+  private let log = Logger(subsystem: "io.github.skfallin.Swoop", category: "overlay")
 
   /// One run of switches under a single overlay: the Space changes underneath it and one reveal plays when switching pauses.
   private struct Burst {

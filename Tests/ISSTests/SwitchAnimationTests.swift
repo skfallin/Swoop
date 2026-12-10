@@ -1,4 +1,4 @@
-@testable import InstantSpaceSwitcher
+@testable import Swoop
 import XCTest
 
 final class SwitchAnimationTests: XCTestCase {

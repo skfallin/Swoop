@@ -2,10 +2,10 @@
 import PackageDescription
 
 let package = Package(
-    name: "InstantSpaceSwitcher",
+    name: "Swoop",
     platforms: [.macOS(.v13)],
     products: [
-        .executable(name: "InstantSpaceSwitcher", targets: ["InstantSpaceSwitcher"]),
+        .executable(name: "Swoop", targets: ["Swoop"]),
         .executable(name: "ISSCli", targets: ["ISSCli"])
     ],
     targets: [
@@ -19,7 +19,7 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "InstantSpaceSwitcher",
+            name: "Swoop",
             dependencies: ["ISS"]
         ),
         .executableTarget(
@@ -29,7 +29,7 @@ let package = Package(
         ),
         .testTarget(
             name: "ISSTests",
-            dependencies: ["ISS", "InstantSpaceSwitcher"]
+            dependencies: ["ISS", "Swoop"]
         )
     ]
 )

@@ -13,5 +13,5 @@ line_length:
 
 excluded:
   - .build
-  - InstantSpaceSwitcher.app
+  - Swoop.app
   - InstantSpaces_old
