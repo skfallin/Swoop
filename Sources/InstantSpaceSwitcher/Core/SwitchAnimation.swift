@@ -9,8 +9,8 @@ enum SwitchAnimation: String, CaseIterable {
 
   var title: String {
     switch self {
-    case .instant: return "Instant"
-    case .native: return "Native Slide"
+    case .instant: return "None (Instant)"
+    case .native: return "macOS Native Slide"
     case .fade: return "Fade"
     case .slide: return "Slide"
     case .zoom: return "Zoom"
@@ -40,6 +40,12 @@ enum SwitchAnimation: String, CaseIterable {
 
   static func stored(_ defaults: UserDefaults = .standard) -> SwitchAnimation {
     parse(defaults.string(forKey: defaultsKey), savedSpeed: defaults.double(forKey: "gestureSpeed"))
+  }
+
+  /// Native Slide does nothing at Instant speed or with none saved, so pick "Faster" (60).
+  static func ensureNativeSpeed(_ defaults: UserDefaults = .standard) {
+    let saved = defaults.double(forKey: "gestureSpeed")
+    if saved <= 0 || saved >= instantSpeed { defaults.set(60.0, forKey: "gestureSpeed") }
   }
 
   /// Only Native Slide uses the saved speed; the others animate over an instant switch.

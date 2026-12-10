@@ -98,8 +98,9 @@ echo "Injecting git SHA: ${GIT_SHA}"
 /usr/libexec/PlistBuddy -c "Set :GitCommitHash ${GIT_SHA}" "${APP_BUNDLE}/Contents/Info.plist"
 
 echo ""
-echo "Signing (ad-hoc)..."
-codesign --force --deep --sign - "${APP_BUNDLE}"
+# A stable identity keeps Accessibility/Screen Recording grants across rebuilds; default is ad-hoc.
+echo "Signing (${CODESIGN_IDENTITY:-ad-hoc})..."
+codesign --force --deep --sign "${CODESIGN_IDENTITY:--}" "${APP_BUNDLE}"
 
 echo ""
 echo "App bundled at $(pwd)/${APP_BUNDLE} (${BUILD_CONFIG})"

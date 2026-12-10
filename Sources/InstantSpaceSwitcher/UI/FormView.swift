@@ -26,15 +26,17 @@ final class FormView: NSView {
     return gridView.numberOfRows > 0
   }
 
-  func addRow(label: NSView?, control: NSView) {
+  @discardableResult
+  func addRow(label: NSView?, control: NSView) -> NSGridRow {
     let labelView = label ?? NSView()
     let row = gridView.addRow(with: [labelView, control])
     row.cell(at: 0).xPlacement = .trailing
     row.cell(at: 1).xPlacement = .leading
-    
+
     // Set vertical alignment back to center
     row.cell(at: 0).yPlacement = .center
     row.cell(at: 1).yPlacement = .center
+    return row
   }
 
   func addSectionHeading(_ title: String, control: NSView) {

@@ -40,6 +40,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     SwitchAnimation.applyGestureSpeed()
+    if SwitchAnimation.stored().usesSnapshot {
+      Permissions.requestScreenCapture()
+      SwitchOverlay.shared.prepare()
+    }
 
     if UserDefaults.standard.object(forKey: "overlayDetectionEnabled") as? Bool ?? true {
       iss_set_overlay_detection_enabled(true)
@@ -102,6 +106,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
     let options = [promptKey: true] as CFDictionary
     _ = AXIsProcessTrustedWithOptions(options)
+    // Land on the right pane; retryIssInit and the hotkey tap retry pick the grant up without a restart.
+    NSWorkspace.shared.open(Permissions.accessibilityURL)
   }
 
   private func setupMainMenu() {

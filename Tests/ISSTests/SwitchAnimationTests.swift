@@ -15,6 +15,19 @@ final class SwitchAnimationTests: XCTestCase {
         XCTAssertEqual(SwitchAnimation.blur.effective(captureGranted: false, reduceMotion: false), .blur)
     }
 
+    func testEnsureNativeSpeedReplacesInstantOrMissingSpeed() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "SwitchAnimationTests"))
+        defer { defaults.removePersistentDomain(forName: "SwitchAnimationTests") }
+        SwitchAnimation.ensureNativeSpeed(defaults)
+        XCTAssertEqual(defaults.double(forKey: "gestureSpeed"), 60)
+        defaults.set(2000.0, forKey: "gestureSpeed")
+        SwitchAnimation.ensureNativeSpeed(defaults)
+        XCTAssertEqual(defaults.double(forKey: "gestureSpeed"), 60)
+        defaults.set(80.0, forKey: "gestureSpeed")
+        SwitchAnimation.ensureNativeSpeed(defaults)
+        XCTAssertEqual(defaults.double(forKey: "gestureSpeed"), 80)
+    }
+
     func testReduceMotionTurnsSlideAndZoomIntoFade() {
         XCTAssertEqual(SwitchAnimation.slide.effective(captureGranted: true, reduceMotion: true), .fade)
         XCTAssertEqual(SwitchAnimation.zoom.effective(captureGranted: true, reduceMotion: true), .fade)

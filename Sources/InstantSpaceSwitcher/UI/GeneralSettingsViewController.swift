@@ -14,9 +14,21 @@ final class GeneralSettingsViewController: NSViewController {
   private let swipeOverrideCheckbox = NSButton(
     checkboxWithTitle: "Override swipe gesture", target: nil, action: nil)
   private let animationPopup = NSPopUpButton()
-  private let animationNote = NSTextField(labelWithString: "")
+  private let animationNote = NSTextField(
+    wrappingLabelWithString: "Screen Recording is needed for this style. Blur is used until it is granted.")
+  private lazy var animationNoteStack: NSStackView = {
+    let open = NSButton(title: "Open System Settings", target: self, action: #selector(openScreenCaptureSettings))
+    let relaunch = NSButton(title: "Relaunch", target: self, action: #selector(relaunchApp))
+    let buttons = NSStackView(views: [open, relaunch])
+    buttons.spacing = 8
+    let stack = NSStackView(views: [animationNote, buttons])
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.spacing = 6
+    return stack
+  }()
+  private var animationNoteRow: NSGridRow?
   private let animationSpeedPopup = NSPopUpButton()
-  private let animationSpeedLabel = NSTextField(labelWithString: "Animation Speed:")
   private let launchAtLoginCheckbox = NSButton(
     checkboxWithTitle: "Launch at login", target: nil, action: nil)
   private let hideMenuBarIconCheckbox = NSButton(
@@ -61,6 +73,7 @@ final class GeneralSettingsViewController: NSViewController {
     animationSpeedPopup.action = #selector(animationSpeedChanged)
     animationNote.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
     animationNote.textColor = .secondaryLabelColor
+    animationNote.preferredMaxLayoutWidth = 320
     launchAtLoginCheckbox.target = self
     launchAtLoginCheckbox.action = #selector(launchAtLoginChanged)
     hideMenuBarIconCheckbox.target = self
@@ -91,10 +104,9 @@ final class GeneralSettingsViewController: NSViewController {
     formView.addSectionSpacing()
 
     // Animation
-    formView.addRow(label: NSTextField(labelWithString: "Animation:"), control: animationPopup)
-    formView.addRow(label: nil, control: animationNote)
-    let animationLabel = NSTextField(labelWithString: "Animation Speed:")
-    formView.addRow(label: animationLabel, control: animationSpeedPopup)
+    formView.addRow(label: NSTextField(labelWithString: "Switch Animation:"), control: animationPopup)
+    animationNoteRow = formView.addRow(label: nil, control: animationNoteStack)
+    formView.addRow(label: NSTextField(labelWithString: "Native Slide Speed:"), control: animationSpeedPopup)
     formView.addSectionSpacing()
 
     // OSD
@@ -133,17 +145,6 @@ final class GeneralSettingsViewController: NSViewController {
     hideMenuBarIconCheckbox.state = defaults.bool(forKey: "hideMenuBarIcon") ? .on : .off
     swipeOverrideCheckbox.state = defaults.bool(forKey: "swipeOverride") ? .on : .off
 
-    let animationSpeedValue = defaults.double(forKey: "gestureSpeed")
-    if animationSpeedValue > 0 {
-      if let index = animationSpeedValues.firstIndex(where: { $0 == animationSpeedValue }) {
-        animationSpeedPopup.selectItem(at: index)
-      } else {
-        animationSpeedPopup.selectItem(at: 4)
-      }
-    } else {
-      animationSpeedPopup.selectItem(at: 4)
-    }
-
     refreshAnimationControls()
 
     launchAtLoginCheckbox.state = SMAppService.mainApp.status == .enabled ? .on : .off
@@ -158,9 +159,18 @@ final class GeneralSettingsViewController: NSViewController {
     let style = SwitchAnimation.stored(defaults)
     if let index = SwitchAnimation.allCases.firstIndex(of: style) { animationPopup.selectItem(at: index) }
     animationSpeedPopup.isEnabled = style == .native
-    let missing = style.usesSnapshot && !SwitchOverlay.canCapture
-    animationNote.stringValue = missing ? "Needs Screen Recording permission. Using Blur until granted." : ""
-    animationNote.isHidden = !missing
+    let speed = defaults.double(forKey: "gestureSpeed")
+    animationSpeedPopup.selectItem(at: animationSpeedValues.firstIndex(of: speed) ?? animationSpeedValues.count - 1)
+    // Hide the row, not just the control, or it leaves a gap.
+    animationNoteRow?.isHidden = !(style.usesSnapshot && !SwitchOverlay.canCapture)
+  }
+
+  @objc private func openScreenCaptureSettings() {
+    NSWorkspace.shared.open(Permissions.screenCaptureURL)
+  }
+
+  @objc private func relaunchApp() {
+    Permissions.relaunch()
   }
 
   @objc private func animationChanged(_ sender: NSPopUpButton) {
@@ -168,8 +178,12 @@ final class GeneralSettingsViewController: NSViewController {
     guard SwitchAnimation.allCases.indices.contains(index) else { return }
     let style = SwitchAnimation.allCases[index]
     defaults.set(style.rawValue, forKey: SwitchAnimation.defaultsKey)
-    if style.usesSnapshot && !SwitchOverlay.canCapture { CGRequestScreenCaptureAccess() }
+    if style == .native { SwitchAnimation.ensureNativeSpeed(defaults) }
     SwitchAnimation.applyGestureSpeed(defaults)
+    if style.usesSnapshot {
+      Permissions.requestScreenCapture()
+      SwitchOverlay.shared.prepare()
+    }
     refreshAnimationControls()
   }
 

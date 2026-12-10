@@ -7,7 +7,8 @@ final class OSDWindow {
   private var label: NSTextField?
   private var hideTimer: Timer?
 
-  var windowNumber: Int? { window?.windowNumber }
+  /// Window number while the OSD is showing, so screen captures can leave it out.
+  var visibleWindowNumber: Int? { window.flatMap { $0.alphaValue > 0 ? $0.windowNumber : nil } }
 
   private init() {}
 
@@ -65,7 +66,8 @@ final class OSDWindow {
     window.isReleasedWhenClosed = false
     window.isOpaque = false
     window.backgroundColor = .clear
-    window.level = .statusBar
+    // Above SwitchOverlay (.screenSaver), or the number is hidden while the overlay animates.
+    window.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
     window.collectionBehavior = [.canJoinAllSpaces, .stationary]
     window.ignoresMouseEvents = true
     window.hidesOnDeactivate = false
