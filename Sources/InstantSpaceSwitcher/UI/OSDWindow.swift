@@ -7,6 +7,8 @@ final class OSDWindow {
   private var label: NSTextField?
   private var hideTimer: Timer?
 
+  var windowNumber: Int? { window?.windowNumber }
+
   private init() {}
 
   func show(message: String) {

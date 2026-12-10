@@ -13,6 +13,8 @@ final class GeneralSettingsViewController: NSViewController {
     checkboxWithTitle: "Show on-screen display in Mission Control", target: nil, action: nil)
   private let swipeOverrideCheckbox = NSButton(
     checkboxWithTitle: "Override swipe gesture", target: nil, action: nil)
+  private let animationPopup = NSPopUpButton()
+  private let animationNote = NSTextField(labelWithString: "")
   private let animationSpeedPopup = NSPopUpButton()
   private let animationSpeedLabel = NSTextField(labelWithString: "Animation Speed:")
   private let launchAtLoginCheckbox = NSButton(
@@ -53,8 +55,12 @@ final class GeneralSettingsViewController: NSViewController {
     showOSDInMissionControlCheckbox.action = #selector(showOSDInMissionControlChanged)
     swipeOverrideCheckbox.target = self
     swipeOverrideCheckbox.action = #selector(swipeOverrideChanged)
+    animationPopup.target = self
+    animationPopup.action = #selector(animationChanged)
     animationSpeedPopup.target = self
     animationSpeedPopup.action = #selector(animationSpeedChanged)
+    animationNote.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+    animationNote.textColor = .secondaryLabelColor
     launchAtLoginCheckbox.target = self
     launchAtLoginCheckbox.action = #selector(launchAtLoginChanged)
     hideMenuBarIconCheckbox.target = self
@@ -62,6 +68,7 @@ final class GeneralSettingsViewController: NSViewController {
 
     // Populate data
     for duration in durationPresets { osdDurationPopup.addItem(withTitle: "\(duration)ms") }
+    for style in SwitchAnimation.allCases { animationPopup.addItem(withTitle: style.title) }
     for speed in animationSpeedOptions { animationSpeedPopup.addItem(withTitle: speed) }
 
     // System
@@ -83,7 +90,9 @@ final class GeneralSettingsViewController: NSViewController {
     formView.addRow(label: nil, control: overlayDetectionCheckbox)
     formView.addSectionSpacing()
 
-    // Animation Speed
+    // Animation
+    formView.addRow(label: NSTextField(labelWithString: "Animation:"), control: animationPopup)
+    formView.addRow(label: nil, control: animationNote)
     let animationLabel = NSTextField(labelWithString: "Animation Speed:")
     formView.addRow(label: animationLabel, control: animationSpeedPopup)
     formView.addSectionSpacing()
@@ -135,7 +144,33 @@ final class GeneralSettingsViewController: NSViewController {
       animationSpeedPopup.selectItem(at: 4)
     }
 
+    refreshAnimationControls()
+
     launchAtLoginCheckbox.state = SMAppService.mainApp.status == .enabled ? .on : .off
+  }
+
+  override func viewWillAppear() {
+    super.viewWillAppear()
+    refreshAnimationControls()  // permission may have been granted in System Settings meanwhile
+  }
+
+  private func refreshAnimationControls() {
+    let style = SwitchAnimation.stored(defaults)
+    if let index = SwitchAnimation.allCases.firstIndex(of: style) { animationPopup.selectItem(at: index) }
+    animationSpeedPopup.isEnabled = style == .native
+    let missing = style.usesSnapshot && !SwitchOverlay.canCapture
+    animationNote.stringValue = missing ? "Needs Screen Recording permission. Using Blur until granted." : ""
+    animationNote.isHidden = !missing
+  }
+
+  @objc private func animationChanged(_ sender: NSPopUpButton) {
+    let index = sender.indexOfSelectedItem
+    guard SwitchAnimation.allCases.indices.contains(index) else { return }
+    let style = SwitchAnimation.allCases[index]
+    defaults.set(style.rawValue, forKey: SwitchAnimation.defaultsKey)
+    if style.usesSnapshot && !SwitchOverlay.canCapture { CGRequestScreenCaptureAccess() }
+    SwitchAnimation.applyGestureSpeed(defaults)
+    refreshAnimationControls()
   }
 
   @objc private func showOSDChanged(_ sender: NSButton) {
@@ -183,7 +218,7 @@ final class GeneralSettingsViewController: NSViewController {
     }
 
     defaults.set(velocity, forKey: "gestureSpeed")
-    iss_set_gesture_speed(velocity)
+    SwitchAnimation.applyGestureSpeed(defaults)
   }
 
   @objc private func hideMenuBarIconChanged(_ sender: NSButton) {

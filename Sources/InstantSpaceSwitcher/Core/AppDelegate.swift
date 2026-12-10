@@ -39,13 +39,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       iss_set_swipe_override(true)
     }
 
-    let gestureSpeed = UserDefaults.standard.double(forKey: "gestureSpeed")
-    if gestureSpeed > 0 {
-      iss_set_gesture_speed(gestureSpeed)
-    }
+    SwitchAnimation.applyGestureSpeed()
 
     if UserDefaults.standard.object(forKey: "overlayDetectionEnabled") as? Bool ?? true {
       iss_set_overlay_detection_enabled(true)
+    }
+
+    // Called on the main run loop from hotkeys and the swipe-override tap; anything else switches immediately.
+    iss_set_will_switch_callback { direction, steps in
+      guard Thread.isMainThread else { return false }
+      return MainActor.assumeIsolated { SwitchOverlay.shared.willSwitch(direction: direction, steps: steps) }
     }
 
     iss_set_switch_callback { newSpaceIndex in
