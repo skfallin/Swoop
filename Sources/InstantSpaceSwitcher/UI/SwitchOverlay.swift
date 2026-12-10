@@ -12,8 +12,10 @@ final class SwitchOverlay {
   private var windows: [CGDirectDisplayID: NSWindow] = [:]
   private var filters: [CGDirectDisplayID: SCContentFilter] = [:]  // building one costs ~15 ms, so keep it
   private var active: NSWindow?
+  private var burst: Burst?
+  private var capped = false  // a burst hit its cap: stay instant until switching pauses
+  private var lastSwitchAt: CFTimeInterval = 0
   private var generation = 0
-  private var interrupting = false
   private var awaitingSnapshot: Int?
   private var awaitingNext: Int?
   private var captureStart: (gen: Int, at: CFTimeInterval)?
@@ -22,6 +24,23 @@ final class SwitchOverlay {
   private let easeOut = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
   // Watch with: log stream --level info --predicate 'subsystem == "com.interversehq.InstantSpaceSwitcher"'
   private let log = Logger(subsystem: "com.interversehq.InstantSpaceSwitcher", category: "overlay")
+
+  /// One run of switches under a single overlay: the Space changes underneath it and one reveal plays when switching pauses.
+  private struct Burst {
+    let window: NSWindow
+    let screen: NSScreen
+    let style: SwitchAnimation
+    var direction: ISSDirection
+    var steps: UInt32
+    var count = 1
+    let start = CACurrentMediaTime()
+    var sheet: CALayer?
+    var next: CALayer?  // the Slide push's incoming Space, kept across the burst so it never jumps
+    var extra: Double { 0.04 * Double(max(steps, 1) - 1) }  // multi-step jumps take longer to land
+  }
+
+  /// Holding a key must not freeze the screen behind a stale image for longer than this.
+  private let maxBurst = 2.0
 
   /// ScreenCaptureKit normally answers in ~30 ms; past this, switching without animation beats a late switch.
   private let captureBudget = 0.07
@@ -73,10 +92,15 @@ final class SwitchOverlay {
       captureGranted: Self.canCapture,
       reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
     guard style.isCustom, let screen = cursorScreen() else { return false }
-    // Rapid repeat: this switch lands instantly, so end the running animation fast instead of letting it play over a changed Space.
-    if active != nil || awaitingSnapshot != nil || captureBusy {
-      log.info("skipped: active=\(self.active != nil) awaiting=\(self.awaitingSnapshot != nil) busy=\(self.captureBusy)")
-      interrupt()
+    let now = CACurrentMediaTime()
+    defer { lastSwitchAt = now }
+    if capped {
+      if now - lastSwitchAt < 0.3 { return false }
+      capped = false
+    }
+    if burst != nil { return coalesce(direction, steps, now) }
+    if active != nil || captureBusy {
+      log.info("skipped: active=\(self.active != nil) busy=\(self.captureBusy)")
       return false
     }
 
@@ -84,24 +108,19 @@ final class SwitchOverlay {
     let gen = generation
     speed = SwitchAnimation.durationScale()
     let window = window(for: screen)
-    let extra = 0.04 * Double(max(steps, 1) - 1)  // multi-step jumps take longer to land
-    // Hard stop, whatever happens below: pre-reveal path (~0.8 s + 0.12 s push capture + extra) plus the scaled reveal.
-    after(1.1 + 0.4 * speed + extra, gen) {
-      if self.active != nil { self.log.info("hard stop fired while still active") }
-      self.finish()
-    }
-    let quiet = steps > 1 ? 0.06 : 0
+    burst = Burst(window: window, screen: screen, style: style, direction: direction, steps: steps)
+    armHardStop(gen)
 
     if style == .blur {
       showBlur(on: window)
       after(0.08, gen) {
         self.committed(gen)
-        self.whenSettled(gen, settle: 0.05 + extra, quiet: quiet) { self.hideBlur(window, gen) }
+        self.settle(gen)
       }
       return true
     }
 
-    guard #available(macOS 14, *), let displayID = displayID(screen) else { return false }
+    guard #available(macOS 14, *), let displayID = displayID(screen) else { burst = nil; return false }
     let started = CACurrentMediaTime()
     captureStart = (gen, started)
     awaitingSnapshot = gen
@@ -109,29 +128,90 @@ final class SwitchOverlay {
     after(captureBudget, gen) {
       guard self.awaitingSnapshot == gen else { return }
       self.log.info("capture over \(Int(self.captureBudget * 1000)) ms budget -> instant")
-      self.awaitingSnapshot = nil
-      self.commit(gen)
+      self.instant(gen)
     }
     Task { @MainActor in
       let image = await self.capture(screen, displayID)
       self.log.info("capture \(Int((CACurrentMediaTime() - started) * 1000)) ms")
       if self.captureStart?.gen == gen { self.captureStart = nil }
       guard self.awaitingSnapshot == gen else { return }
-      self.awaitingSnapshot = nil
       guard let image else {
         self.log.info("capture nil -> instant")
-        return self.commit(gen)
+        return self.instant(gen)
       }
-      let sheet = self.showSnapshot(image, on: window, scale: screen.backingScaleFactor)
+      // A coalesced switch was committed early, so a Space change already reported means this may show the wrong Space.
+      if (self.burst?.count ?? 1) > 1, self.spaceChangedAt != nil {
+        self.log.info("snapshot taken after a Space change -> instant")
+        return self.instant(gen)
+      }
+      self.awaitingSnapshot = nil
+      self.burst?.sheet = self.showSnapshot(image, on: window, scale: screen.backingScaleFactor)
       // Two frames on screen before the Space changes, so the new Space can't flash through.
       self.after(0.033, gen) {
         self.committed(gen)
-        self.whenSettled(gen, settle: 0.08 + extra, quiet: quiet) {
-          self.reveal(sheet, on: window, style: style, direction: direction, screen: screen, displayID: displayID)
-        }
+        self.settle(gen)
       }
     }
     return true
+  }
+
+  /// A switch during a burst keeps the overlay and lets the Space change underneath; the reveal waits for it to settle.
+  private func coalesce(_ direction: ISSDirection, _ steps: UInt32, _ now: CFTimeInterval) -> Bool {
+    guard var b = burst else { return false }
+    if now - b.start > maxBurst {
+      log.info("burst over \(Int(self.maxBurst)) s -> instant")
+      capped = true
+      interrupt()
+      return false
+    }
+    b.count += 1
+    b.direction = direction  // Slide uses the latest direction
+    b.steps = steps
+    burst = b
+    log.info("coalesced: n=\(b.count)")
+    spaceChangedAt = nil
+    // Capture still in flight: C already posted the first switch, so this one becomes the pending switch and lands once the
+    // snapshot shows. Dropping the snapshot instead would make every fast second press instant.
+    if awaitingSnapshot != nil { return true }
+
+    // Overlay is up: freeze whatever the reveal had reached, let this switch land now, and reveal once after it settles.
+    generation += 1
+    awaitingNext = nil
+    [b.sheet, b.next].compactMap { $0 }.forEach(freeze)
+    if b.style == .blur { fade(b.window, to: 1, duration: 0.08) }
+    armHardStop(generation)
+    settle(generation)
+    return false
+  }
+
+  private func armHardStop(_ gen: Int) {
+    // Whatever happens below: pre-reveal path (~0.8 s + 0.12 s push capture + extra) plus the scaled reveal.
+    after(1.1 + 0.4 * speed + (burst?.extra ?? 0), gen) {
+      if self.active != nil { self.log.info("hard stop fired while still active") }
+      self.finish()
+    }
+  }
+
+  /// Once the last switch has settled, the burst ends with one reveal.
+  private func settle(_ gen: Int) {
+    guard let b = burst else { return }
+    let quiet = b.steps > 1 || b.count > 1 ? 0.06 : 0
+    whenSettled(gen, settle: (b.style == .blur ? 0.05 : 0.08) + b.extra, quiet: quiet) {
+      guard let b = self.burst else { return }
+      self.log.info("burst end: n=\(b.count) after \(Int((CACurrentMediaTime() - b.start) * 1000)) ms")
+      if b.style == .blur { self.hideBlur(b.window, gen) } else { self.reveal(b) }
+    }
+  }
+
+  /// Holds a layer where it currently is on screen, so a restarted reveal continues from there.
+  private func freeze(_ layer: CALayer) {
+    let shown = layer.presentation() ?? layer
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    layer.opacity = shown.opacity
+    layer.transform = shown.transform
+    CATransaction.commit()
+    layer.removeAllAnimations()
   }
 
   // MARK: Capture
@@ -175,6 +255,13 @@ final class SwitchOverlay {
     if generation == gen { iss_commit_pending_switch() }
   }
 
+  /// Gives up on animating this switch: it lands now.
+  private func instant(_ gen: Int) {
+    awaitingSnapshot = nil
+    burst = nil
+    commit(gen)
+  }
+
   private func committed(_ gen: Int) {
     commit(gen)
     spaceChangedAt = nil
@@ -205,34 +292,35 @@ final class SwitchOverlay {
   }
 
   private func finish() {
+    burst = nil
+    awaitingSnapshot = nil
+    awaitingNext = nil
     guard let window = active else { return }
     window.orderOut(nil)
     window.alphaValue = 1
     window.contentView?.subviews.forEach { $0.removeFromSuperview() }
     window.contentView?.layer?.sublayers?.forEach { $0.removeAllAnimations(); $0.contents = nil; $0.removeFromSuperlayer() }
     active = nil
-    awaitingSnapshot = nil
-    awaitingNext = nil
-    interrupting = false
   }
 
-  /// Ends the running animation quickly; the bumped generation voids its pending timers and completions.
+  /// Ends the running burst quickly; the bumped generation voids its pending timers and completions.
   private func interrupt() {
-    if interrupting { return }  // key repeat: the fade-out already running covers this switch too
     generation += 1
+    burst = nil
     awaitingSnapshot = nil
     awaitingNext = nil
     guard let window = active else { return }
-    interrupting = true
     let gen = generation
     after(0.2, gen) { self.finish() }  // backstop in case the completion handler never fires
+    fade(window, to: 0, duration: 0.08) { if self.generation == gen, self.active === window { self.finish() } }
+  }
+
+  private func fade(_ window: NSWindow, to alpha: CGFloat, duration: Double, then done: (@MainActor () -> Void)? = nil) {
     NSAnimationContext.runAnimationGroup { ctx in
-      ctx.duration = 0.08
+      ctx.duration = duration
       ctx.timingFunction = easeOut
-      window.animator().alphaValue = 0
-    } completionHandler: {
-      MainActor.assumeIsolated { if self.generation == gen, self.active === window { self.finish() } }
-    }
+      window.animator().alphaValue = alpha
+    } completionHandler: { MainActor.assumeIsolated { done?() } }
   }
 
   private func makeSheet(_ image: CGImage, in window: NSWindow, scale: CGFloat) -> CALayer {
@@ -266,64 +354,67 @@ final class SwitchOverlay {
     window.alphaValue = 0
     window.orderFrontRegardless()
     active = window
-    NSAnimationContext.runAnimationGroup { ctx in
-      ctx.duration = 0.08  // part of the pre-switch wait, so not scaled by the speed setting
-      ctx.timingFunction = easeOut
-      window.animator().alphaValue = 1
-    }
+    fade(window, to: 1, duration: 0.08)  // part of the pre-switch wait, so not scaled by the speed setting
   }
 
   private func hideBlur(_ window: NSWindow, _ gen: Int) {
-    NSAnimationContext.runAnimationGroup { ctx in
-      ctx.duration = 0.2 * speed
-      ctx.timingFunction = easeOut
-      window.animator().alphaValue = 0
-    } completionHandler: {
-      // The window is reused: a stale completion must not finish a newer animation.
-      MainActor.assumeIsolated { if self.generation == gen, self.active === window { self.finish() } }
-    }
+    // The window is reused: a stale completion must not finish a newer animation.
+    fade(window, to: 0, duration: 0.2 * speed) { if self.generation == gen, self.active === window { self.finish() } }
   }
 
-  private func reveal(
-    _ sheet: CALayer, on window: NSWindow, style: SwitchAnimation, direction: ISSDirection, screen: NSScreen,
-    displayID: CGDirectDisplayID
-  ) {
+  private func reveal(_ b: Burst) {
+    guard let sheet = b.sheet else { return finish() }
     let gen = generation
-    guard style == .slide else {
-      play(sheet, style: style)
+    guard b.style == .slide else {
+      play(sheet, style: b.style)
       return after(0.32 * speed, gen) { self.finish() }
     }
     // A real push needs the new Space too; if it is late, the old one just slides away.
-    guard #available(macOS 14, *) else { return slide(sheet, next: nil, direction: direction, width: screen.visibleFrame.width) }
+    let width = b.screen.visibleFrame.width
+    guard #available(macOS 14, *), let displayID = displayID(b.screen) else {
+      return slide(sheet, next: nil, direction: b.direction, width: width)
+    }
     awaitingNext = gen
     after(0.12, gen) {
       guard self.awaitingNext == gen else { return }
       self.log.info("push fallback: next Space capture late")
       self.awaitingNext = nil
-      self.slide(sheet, next: nil, direction: direction, width: screen.visibleFrame.width)
+      self.burst?.next?.removeFromSuperlayer()  // it shows an earlier Space of this burst
+      self.burst?.next = nil
+      self.slide(sheet, next: nil, direction: b.direction, width: width)
     }
     Task { @MainActor in
-      let image = await self.capture(screen, displayID)  // our overlay is excluded by the filter
+      let image = await self.capture(b.screen, displayID)  // our overlay is excluded by the filter
       guard self.awaitingNext == gen else { return }
       self.awaitingNext = nil
-      let next = image.map { self.makeSheet($0, in: window, scale: screen.backingScaleFactor) }
-      self.slide(sheet, next: next, direction: direction, width: screen.visibleFrame.width)
+      if let image { self.setNext(image, b) }
+      self.slide(sheet, next: self.burst?.next, direction: b.direction, width: width)
     }
   }
 
+  /// Puts the final Space's image in the incoming layer, starting it off-screen unless a frozen one is already moving.
+  private func setNext(_ image: CGImage, _ b: Burst) {
+    if let next = burst?.next { return next.contents = image }
+    let next = makeSheet(image, in: b.window, scale: b.screen.backingScaleFactor)
+    next.setAffineTransform(CGAffineTransform(translationX: -slideSign(b.direction) * b.screen.visibleFrame.width, y: 0))
+    burst?.next = next
+  }
+
   private func play(_ sheet: CALayer, style: SwitchAnimation) {
+    let (opacity, scale) = (sheet.opacity, sheet.affineTransform().a)  // a restarted burst continues from where it froze
     CATransaction.begin()
     CATransaction.setDisableActions(true)  // only our explicit animations should run
     sheet.opacity = 0
     if style == .zoom { sheet.setAffineTransform(CGAffineTransform(scaleX: 0.9, y: 0.9)) }
     CATransaction.commit()
-    if style == .zoom { sheet.add(basic("transform.scale", from: 1, to: 0.9, duration: 0.3 * speed), forKey: "scale") }
-    sheet.add(basic("opacity", from: 1, to: 0, duration: 0.25 * speed), forKey: "fade")
+    if style == .zoom { sheet.add(basic("transform.scale", from: Double(scale), to: 0.9, duration: 0.3 * speed), forKey: "scale") }
+    sheet.add(basic("opacity", from: Double(opacity), to: 0, duration: 0.25 * speed), forKey: "fade")
   }
 
   /// Moving right pushes the old Space off to the left; critically damped so it never bounces.
   private func slide(_ old: CALayer, next: CALayer?, direction: ISSDirection, width: CGFloat) {
-    let sign: CGFloat = direction == ISSDirectionRight ? -1 : 1
+    let sign = slideSign(direction)
+    let (oldFrom, nextFrom) = (old.affineTransform().tx, next?.affineTransform().tx ?? 0)  // non-zero when a burst froze mid-slide
     let travel = sign * width * (next == nil ? 1.05 : 1)  // the card needs extra to clear its shadow
     if next != nil { old.shadowOpacity = 0 }
     CATransaction.begin()
@@ -331,10 +422,12 @@ final class SwitchOverlay {
     old.setAffineTransform(CGAffineTransform(translationX: travel, y: 0))
     next?.setAffineTransform(.identity)
     CATransaction.commit()
-    old.add(spring(from: 0, to: travel), forKey: "slide")
-    next?.add(spring(from: -sign * width, to: 0), forKey: "slide")
+    old.add(spring(from: oldFrom, to: travel), forKey: "slide")
+    next?.add(spring(from: nextFrom, to: 0), forKey: "slide")
     after(0.32 * speed, generation) { self.finish() }
   }
+
+  private func slideSign(_ direction: ISSDirection) -> CGFloat { direction == ISSDirectionRight ? -1 : 1 }
 
   private func spring(from: CGFloat, to: CGFloat) -> CASpringAnimation {
     let spring = CASpringAnimation(keyPath: "transform.translation.x")
